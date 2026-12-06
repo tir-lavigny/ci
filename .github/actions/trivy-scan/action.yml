@@ -1,0 +1,146 @@
+name: Trivy scan gate
+description: Scan published images for fixable CRITICAL vulnerabilities and secrets, then sync secret findings as planning issues
+
+inputs:
+  version:
+    description: Image tag under scan, used for the step summary and issue body
+    required: true
+  images:
+    description: JSON array of {"name","ref"} objects
+    required: true
+  app-client-id:
+    description: GitHub App client ID used to sync secret issues
+    required: true
+  app-private-key:
+    description: GitHub App private key used to sync secret issues
+    required: true
+  sync-issues:
+    description: Set to false to skip planning issue sync
+    required: false
+    default: 'true'
+
+outputs:
+  secret-count:
+    description: Number of detected secrets
+    value: ${{ steps.scan.outputs.secret_count }}
+
+runs:
+  using: composite
+  steps:
+    - name: Set up Trivy
+      uses: aquasecurity/setup-trivy@81e514348e19b6112ce2a7e3ecbafe19c1e1f567 # v0.3.1
+      with:
+        version: v0.76.1
+        cache: true
+
+    - name: Scan images
+      id: scan
+      shell: bash
+      continue-on-error: true
+      env:
+        VERSION: ${{ inputs.version }}
+        IMAGES: ${{ inputs.images }}
+      run: |
+        set -euo pipefail
+        OUT="${RUNNER_TEMP}/trivy"
+        mkdir -p "$OUT"
+
+        trivy image --scanners vuln,secret --image-src remote --skip-check-update \
+          --skip-version-check --download-db-only --quiet --timeout 15m
+
+        names=()
+        while IFS=$'\t' read -r name ref; do
+          names+=("$name")
+          trivy image --scanners vuln,secret --image-src remote --skip-check-update \
+            --skip-version-check --ignore-unfixed --severity HIGH,CRITICAL \
+            --timeout 15m --quiet --format json -o "${OUT}/${name}.json" "$ref" &
+        done < <(jq -r '.[] | "\(.name)\t\(.ref)"' <<< "$IMAGES")
+        wait
+
+        {
+          echo "## Trivy scan: ${VERSION}"
+          for name in "${names[@]}"; do
+            echo "### ${name}"
+            trivy convert --scanners vuln,secret --format table --severity HIGH,CRITICAL \
+              "${OUT}/${name}.json"
+          done
+        } >> "$GITHUB_STEP_SUMMARY"
+
+        DB_SUMMARY="$(jq -r '"published \(.UpdatedAt), next update \(.NextUpdate)"' \
+          "${XDG_CACHE_HOME:-$HOME/.cache}/trivy/db/metadata.json" 2>/dev/null \
+          || echo "metadata unavailable")"
+        RUN_URL="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+
+        cat > "$OUT/secret-issues.jq" <<'JQ'
+        [ .Results[] | select(.Class == "secret") | .Target as $target
+          | .Secrets[] | {rule: .RuleID, title: .Title, path: $target,
+                          severity: .Severity, line: .StartLine} ]
+        | group_by("\(.rule)|\(.path)")
+        | map(.[0] as $first | {
+            title: "[secret] \($first.rule) in \($first.path) (\($image))",
+            body: (
+              "Secret detected by the container image scan gate.\n\n"
+              + "- **Image**: `\($ref)`\n"
+              + "- **Rule**: `\($first.rule)` — \($first.title)\n"
+              + "- **Path**: `\($first.path)`\n"
+              + "- **Findings**:\n"
+              + ([.[] | "  - `\(.path):\(.line)` — \(.severity)"] | join("\n"))
+              + "\n- **Vulnerability DB**: \($db)\n"
+              + "- **Run**: \($run_url)\n\n"
+              + "The matched value is intentionally not reproduced here; see the run summary.\n\n"
+              + "Checklist:\n"
+              + "- [ ] Rotate the credential\n"
+              + "- [ ] Remove the source from the build context (`Dockerfile` / `.dockerignore`)\n"
+              + "- [ ] Rebuild — this issue closes automatically once the scan is clean\n"
+            )
+          })
+        JQ
+
+        total_secrets=0
+        fail=0
+        issue_files=()
+        for name in "${names[@]}"; do
+          ref="$(jq -r --arg name "$name" '.[] | select(.name == $name) | .ref' <<< "$IMAGES")"
+
+          jq -f "$OUT/secret-issues.jq" --arg image "$name" --arg ref "$ref" \
+            --arg db "$DB_SUMMARY" --arg run_url "$RUN_URL" \
+            "${OUT}/${name}.json" > "${OUT}/secret-issues-${name}.json"
+          issue_files+=("${OUT}/secret-issues-${name}.json")
+
+          vulns="$(jq '[.Results[]?.Vulnerabilities[]? | select(.Severity == "CRITICAL")] | length' "${OUT}/${name}.json")"
+          secrets="$(jq '[.Results[]?.Secrets[]?] | length' "${OUT}/${name}.json")"
+          total_secrets=$((total_secrets + secrets))
+          if (( vulns > 0 )); then
+            echo "::error::${name}: ${vulns} fixable CRITICAL — deploy blocked"
+            fail=1
+          fi
+          if (( secrets > 0 )); then
+            echo "::error::${name}: ${secrets} secret(s) detected — deploy blocked"
+            fail=1
+          fi
+        done
+
+        jq -s 'add // []' "${issue_files[@]}" > "${OUT}/secret-issues.json"
+        echo "secret_count=${total_secrets}" >> "$GITHUB_OUTPUT"
+        echo "failed=${fail}" >> "$GITHUB_OUTPUT"
+
+        exit "$fail"
+
+    - name: Sync secret issues
+      if: inputs.sync-issues == 'true' && steps.scan.outputs.secret_count != ''
+      uses: $/.github/actions/planning-issue-sync
+      with:
+        client-id: ${{ inputs.app-client-id }}
+        private-key: ${{ inputs.app-private-key }}
+        label: security-secret
+        label-description: Secret detected in a published container image
+        label-color: b60205
+        issues-file: ${{ runner.temp }}/trivy/secret-issues.json
+        close-missing: 'true'
+
+    - name: Fail on gate violations
+      if: steps.scan.outcome == 'failure' || steps.scan.outputs.failed == 'true'
+      shell: bash
+      run: |
+        echo "::error::scan gate failed — deploy blocked"
+        exit 1
