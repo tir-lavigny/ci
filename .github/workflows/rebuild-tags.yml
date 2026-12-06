@@ -1,0 +1,88 @@
+name: Rebuild tags
+
+on:
+  workflow_call:
+    secrets:
+      APP_CLIENT_ID:
+        required: true
+      APP_PRIVATE_KEY:
+        required: true
+    outputs:
+      prod:
+        description: Production rebuild tag
+        value: ${{ jobs.rebuild-tags.outputs.prod }}
+      staging:
+        description: Staging rebuild tag, empty when no dev tag exists
+        value: ${{ jobs.rebuild-tags.outputs.staging }}
+
+permissions:
+  contents: read
+
+jobs:
+  rebuild-tags:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      prod: ${{ steps.compute.outputs.prod }}
+      staging: ${{ steps.compute.outputs.staging }}
+    steps:
+      - name: Generate app token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        id: app-token
+        with:
+          client-id: ${{ secrets.APP_CLIENT_ID }}
+          private-key: ${{ secrets.APP_PRIVATE_KEY }}
+          permission-contents: write
+
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          token: ${{ steps.app-token.outputs.token }}
+          fetch-depth: 0
+          persist-credentials: true
+
+      - name: Compute and create rev tags
+        id: compute
+        env:
+          INSTALLATION_ID: ${{ steps.app-token.outputs.installation-id }}
+        run: |
+          set -euo pipefail
+          DATE=$(date -u +%Y%m%d)
+
+          LATEST=$(git tag -l 'v*' | grep -vE '\-(dev|rev)' | sort -V | tail -1)
+          if [ -z "$LATEST" ]; then echo "::error::no release tag found"; exit 1; fi
+          PROD="${LATEST}-rev.${DATE}"
+
+          LATEST_DEV=$(git tag -l 'v*' | grep -v rev | grep -E '\-dev\.' | sort -V | tail -1 || true)
+          STAGING=""
+          if [ -n "$LATEST_DEV" ]; then
+            STAGING="${LATEST_DEV}-rev.${DATE}"
+          else
+            echo "::warning::no dev tag found — staging rebuild skipped"
+          fi
+
+          echo "prod=${PROD}" >> "$GITHUB_OUTPUT"
+          echo "staging=${STAGING}" >> "$GITHUB_OUTPUT"
+
+          git config user.name "tir-lavigny-cd[bot]"
+          git config user.email "${INSTALLATION_ID}+tir-lavigny-cd[bot]@users.noreply.github.com"
+          PROD_COMMIT=$(git rev-parse "${LATEST}^{commit}")
+          STAGING_COMMIT=""
+          if [ -n "$LATEST_DEV" ]; then
+            STAGING_COMMIT=$(git rev-parse "${LATEST_DEV}^{commit}")
+          fi
+          tag_commit() {
+            local tag="$1" commit="$2"
+            if git rev-parse "$tag" >/dev/null 2>&1; then
+              echo "tag exists: $tag"
+            else
+              git tag -a "$tag" "$commit" -m "Weekly rebuild"
+              git push origin "$tag"
+              echo "created: $tag -> $(git rev-parse --short "$commit")"
+            fi
+          }
+          tag_commit "$PROD" "$PROD_COMMIT"
+          if [ -n "$STAGING" ]; then
+            tag_commit "$STAGING" "$STAGING_COMMIT"
+          fi

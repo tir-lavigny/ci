@@ -1,0 +1,86 @@
+name: Rebuild review issue
+
+on:
+  workflow_call:
+    inputs:
+      title:
+        description: Issue title, e.g. "[rev] tir-lavigny — production image ready for review"
+        required: true
+        type: string
+      production_url:
+        description: Production URL shown in the issue
+        required: true
+        type: string
+      staging_url:
+        description: Staging URL shown in the issue
+        required: true
+        type: string
+      prod:
+        required: true
+        type: string
+      staging:
+        required: false
+        type: string
+        default: ""
+    secrets:
+      APP_CLIENT_ID:
+        required: true
+      APP_PRIVATE_KEY:
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  review-issue:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Build review issue payload
+        env:
+          SOURCE_REPO: ${{ github.repository }}
+          PROD: ${{ inputs.prod }}
+          STAGING: ${{ inputs.staging }}
+          STAGING_URL: ${{ inputs.staging_url }}
+          PRODUCTION_URL: ${{ inputs.production_url }}
+          TITLE: ${{ inputs.title }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          DEPLOY_URL: ${{ github.server_url }}/${{ github.repository }}/actions/workflows/deploy-production.yml
+        run: |
+          set -euo pipefail
+          if [ -n "$STAGING" ]; then
+            STAGING_LINE="- **Staging tag**: \`${STAGING}\` — deployed automatically; verify at ${STAGING_URL}"
+          else
+            STAGING_LINE="- **Staging**: skipped this cycle (no dev tag)"
+          fi
+          BODY="$(cat <<EOF
+          Weekly rebuild ready for production review.
+
+          - **Source repo**: [\`${SOURCE_REPO}\`](https://github.com/${SOURCE_REPO})
+          - **Production tag**: \`${PROD}\` (images built + scan-gated, NOT deployed)
+          ${STAGING_LINE}
+          - **Scan**: gate passed (no fixable CRITICAL) — full report in the [build run](${RUN_URL}) step summary
+
+          Checklist:
+          - [ ] Review scan summary + staging
+          - [ ] Deploy: run [Deploy to production](${DEPLOY_URL}) with version \`${PROD}\`
+          - [ ] Verify ${PRODUCTION_URL}
+          - [ ] Close this issue
+
+          Body refreshes on every rebuild while open; closing after deployment re-notifies on the next cycle.
+          EOF
+          )"
+          mkdir -p "$RUNNER_TEMP/planning"
+          jq -n --arg title "$TITLE" --arg body "$BODY" \
+            '[{title: $title, body: $body}]' > "$RUNNER_TEMP/planning/review-issue.json"
+
+      - name: Sync review issue
+        uses: $/.github/actions/planning-issue-sync
+        with:
+          client-id: ${{ secrets.APP_CLIENT_ID }}
+          private-key: ${{ secrets.APP_PRIVATE_KEY }}
+          label: rebuild-review
+          label-description: Weekly rebuild awaiting production review
+          label-color: '0e8a16'
+          issues-file: ${{ runner.temp }}/planning/review-issue.json

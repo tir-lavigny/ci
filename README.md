@@ -103,6 +103,40 @@ jobs:
       APP_PRIVATE_KEY: ${{ secrets.APP_PRIVATE_KEY }}
 ```
 
+### `rebuild-tags.yml`
+
+Creates the weekly `-rev.<date>` lineage tags at the latest release commit and
+at the latest dev commit. Callers keep their own `schedule` and
+`workflow_dispatch` triggers and their build jobs; this workflow only does the
+tag computation and push.
+
+Outputs: `prod`, `staging` (empty when no dev tag exists).
+
+Secrets: `APP_CLIENT_ID`, `APP_PRIVATE_KEY` (contents write).
+
+```yaml
+jobs:
+  rebuild-tags:
+    permissions:
+      contents: read
+    uses: tir-lavigny/ci/.github/workflows/rebuild-tags.yml@<sha> # vX.Y.Z
+    secrets:
+      APP_CLIENT_ID: ${{ secrets.APP_CLIENT_ID }}
+      APP_PRIVATE_KEY: ${{ secrets.APP_PRIVATE_KEY }}
+```
+
+### `review-issue.yml`
+
+Builds the `[rev]` review issue payload and syncs it into
+`tir-lavigny/planning` through the `planning-issue-sync` action.
+
+Inputs: `title`, `production_url`, `staging_url`, `prod`, `staging`.
+
+Secrets: `APP_CLIENT_ID`, `APP_PRIVATE_KEY`.
+
+Run it only when both rebuild builds succeeded; the caller owns that
+condition.
+
 ## Composite actions
 
 ### `image-changes`
