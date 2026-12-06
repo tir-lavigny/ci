@@ -1,0 +1,103 @@
+name: Release from prod
+
+on:
+  workflow_call:
+    secrets:
+      APP_CLIENT_ID:
+        required: true
+      APP_PRIVATE_KEY:
+        required: true
+
+permissions: {}
+
+jobs:
+  release:
+    name: Tag and release
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Generate app token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        id: app-token
+        with:
+          client-id: ${{ secrets.APP_CLIENT_ID }}
+          private-key: ${{ secrets.APP_PRIVATE_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
+
+      - name: Checkout prod
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          token: ${{ steps.app-token.outputs.token }}
+          fetch-depth: 0
+          persist-credentials: true
+
+      - name: Create release tag and GitHub Release
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          GH_REPO: ${{ github.repository }}
+          PUSH_SHA: ${{ github.sha }}
+          INSTALLATION_ID: ${{ steps.app-token.outputs.installation-id }}
+        run: |
+          set -euo pipefail
+
+          compute_version() {
+            local base="$1" kind="$2" major minor patch
+            major=$(printf '%s' "$base" | sed -nE 's/^v([0-9]+)\.[0-9]+\.[0-9]+$/\1/p')
+            minor=$(printf '%s' "$base" | sed -nE 's/^v[0-9]+\.([0-9]+)\.[0-9]+$/\1/p')
+            patch=$(printf '%s' "$base" | sed -nE 's/^v[0-9]+\.[0-9]+\.([0-9]+)$/\1/p')
+            case "$kind" in
+              major) printf 'v%d.%d.%d' $((major + 1)) 0 0 ;;
+              minor) printf 'v%d.%d.%d' "$major" $((minor + 1)) 0 ;;
+              patch) printf 'v%d.%d.%d' "$major" "$minor" $((patch + 1)) ;;
+            esac
+          }
+
+          pr_json=$(gh api "repos/${GH_REPO}/commits/${PUSH_SHA}/pulls")
+          if [ -z "$(printf '%s' "$pr_json" | jq '.[0] // empty')" ]; then
+            echo "::warning::push to prod is not associated with a PR — no release created"
+            exit 0
+          fi
+          pr_number=$(printf '%s' "$pr_json" | jq -r '.[0].number')
+          pr_title=$(printf '%s' "$pr_json" | jq -r '.[0].title')
+          pr_body=$(printf '%s' "$pr_json" | jq -r '.[0].body // ""')
+
+          already=$(git tag --points-at "$PUSH_SHA")
+          if [ -n "$already" ]; then
+            echo "merge commit already tagged ($(printf '%s' "$already" | tr '\n' ',')) — skipping (idempotent rerun)"
+            exit 0
+          fi
+
+          bump=$(printf '%s' "$pr_title" | grep -oiE '#(major|minor|patch)' | head -1 | tr '[:upper:]' '[:lower:]' | tr -d '#' || true)
+          if [ -z "$bump" ]; then
+            bump=$(printf '%s' "$pr_body" | grep -oE '<!-- release-bump: (major|minor|patch) -->' | sed -E 's/.*: ([a-z]+) -->/\1/' | head -1 || true)
+          fi
+          if [ -z "$bump" ]; then
+            echo "::error::merged PR #${pr_number} has no bump marker in title or body"
+            gh pr comment "$pr_number" --body "Release skipped: no #major/#minor/#patch marker found in title or body. The tag was not created — reopen a PR with the marker."
+            exit 1
+          fi
+
+          latest=$(git tag -l 'v*' | grep -vE '\-(dev|rev)' | sort -V | tail -1)
+          version=$(compute_version "$latest" "$bump")
+
+          preview=$(printf '%s' "$pr_title" | grep -oE 'v[0-9]+\.[0-9]+\.[0-9]+' | head -1 || true)
+          if [ -n "$preview" ] && [ "$preview" != "$version" ]; then
+            echo "::warning::version advanced from preview ${preview} to ${version}"
+            gh pr comment "$pr_number" --body "Release version advanced from \`${preview}\` to **${version}** — another release merged into prod before this one." \
+              || echo "::warning::could not comment on PR #${pr_number}"
+          fi
+
+          if git rev-parse "$version" >/dev/null 2>&1; then
+            echo "::error::tag ${version} already exists but points elsewhere — manual collision, not creating it"
+            exit 1
+          fi
+
+          git config user.name "tir-lavigny-cd[bot]"
+          git config user.email "${INSTALLATION_ID}+tir-lavigny-cd[bot]@users.noreply.github.com"
+          git tag -a "$version" -m "Release ${version}"
+          git push origin "$version"
+
+          gh release create "$version" --title "$version" --generate-notes
+          echo "released ${version} (from PR #${pr_number})"
