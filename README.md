@@ -25,6 +25,15 @@ Rules:
   new tag, never moving an old one.
 - Dependabot updates the pinned SHA in caller repositories.
 
+## App token permissions
+
+Tokens that push tags request `contents: write` **and** `workflows: write`.
+GitHub rejects an app token creating a tag at a commit whose workflow files
+differ from the current default branch: `refusing to allow a GitHub App to
+create or update workflow ... without workflows permission`. That is the
+normal case for a rev tag built from an old release commit, so tightening the
+token to contents-only breaks the weekly rebuild.
+
 ## Workflows
 
 ### `dev-tag.yml`
@@ -37,7 +46,8 @@ image-relevant changes.
 | `force` | boolean | `false` | Tag even without image-relevant changes |
 | `ref` | string | `""` | Commit to tag; defaults to the caller ref. `workflow_run` callers pass the tested head SHA |
 
-Secrets: `APP_CLIENT_ID`, `APP_PRIVATE_KEY` (GitHub App with contents write).
+Secrets: `APP_CLIENT_ID`, `APP_PRIVATE_KEY` (GitHub App with contents and
+workflows write).
 
 Caller job: `permissions: contents: read`.
 
@@ -90,8 +100,8 @@ merged PR. Idempotent on re-runs.
 
 Trigger in the caller: `push` on `branches: [prod]`.
 
-Secrets: `APP_CLIENT_ID`, `APP_PRIVATE_KEY` (contents and pull requests
-write).
+Secrets: `APP_CLIENT_ID`, `APP_PRIVATE_KEY` (contents, workflows and pull
+requests write).
 
 ```yaml
 jobs:
@@ -147,7 +157,7 @@ tag computation and push.
 
 Outputs: `prod`, `staging` (empty when no dev tag exists).
 
-Secrets: `APP_CLIENT_ID`, `APP_PRIVATE_KEY` (contents write).
+Secrets: `APP_CLIENT_ID`, `APP_PRIVATE_KEY` (contents and workflows write).
 
 ```yaml
 jobs:
