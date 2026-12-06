@@ -194,6 +194,34 @@ full history (`fetch-depth: 0`), because it resolves both refs with `git`.
 
 Outputs: `changed` (`true`/`false`), `files` (newline-separated).
 
+### `trivy-scan`
+
+Scans the published images, fails on fixable CRITICAL vulnerabilities and on
+detected secrets, writes the table report to the step summary, and syncs
+secret findings as `security-secret` issues in `tir-lavigny/planning`.
+
+Inputs: `version`, `images` (JSON array of `{"name","ref"}`),
+`app-client-id`, `app-private-key`, `sync-issues` (default `true`).
+
+Output: `secret-count`.
+
+```yaml
+- name: Scan images
+  uses: tir-lavigny/ci/.github/actions/trivy-scan@<sha> # vX.Y.Z
+  with:
+    version: ${{ steps.env.outputs.version }}
+    images: |
+      [
+        {"name":"app","ref":"ghcr.io/example/app:${{ steps.env.outputs.version }}"}
+      ]
+    app-client-id: ${{ secrets.APP_CLIENT_ID }}
+    app-private-key: ${{ secrets.APP_PRIVATE_KEY }}
+```
+
+The scan step uses `continue-on-error` so the issue sync still runs after a
+gate failure; a final step fails the job. Net effect matches the inline
+implementation it replaces.
+
 ### `planning-issue-sync`
 
 Creates, updates or closes issues in `tir-lavigny/planning` by title. Moved
