@@ -103,6 +103,41 @@ jobs:
       APP_PRIVATE_KEY: ${{ secrets.APP_PRIVATE_KEY }}
 ```
 
+### `deploy.yml`
+
+Runs a deploy script on the VPS over SSH, in the caller's environment (so
+environment protection rules and deployment records stay on the caller repo).
+
+Inputs: `version`, `environment`, `environment_url`, `script`, `args`.
+
+Secrets: `VPS_SSH_USER`, `VPS_SSH_HOST`, `VPS_SSH_PRIVATE_KEY`.
+
+The version is validated against `vX.Y.Z[-dev.N][-rev.DATE]` before anything
+touches the VPS, and the script name must match `^[a-z0-9-]+$`.
+
+```yaml
+jobs:
+  deploy-staging:
+    needs: docker
+    if: needs.docker.outputs.is_dev == 'true'
+    permissions:
+      contents: read
+    uses: tir-lavigny/ci/.github/workflows/deploy.yml@<sha> # vX.Y.Z
+    with:
+      version: ${{ needs.docker.outputs.version }}
+      environment: staging
+      environment_url: https://staging.example.tir-lavigny.ch
+      script: tir-lavigny-deploy-staging
+    secrets:
+      VPS_SSH_USER: ${{ secrets.VPS_SSH_USER }}
+      VPS_SSH_HOST: ${{ secrets.VPS_SSH_HOST }}
+      VPS_SSH_PRIVATE_KEY: ${{ secrets.VPS_SSH_PRIVATE_KEY }}
+```
+
+Production adds `args: --allow-rev` (and `--register` for the register app).
+Concurrency stays in the caller; do not declare the same group inside the
+called workflow.
+
 ### `rebuild-tags.yml`
 
 Creates the weekly `-rev.<date>` lineage tags at the latest release commit and

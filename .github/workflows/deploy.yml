@@ -1,0 +1,86 @@
+name: Deploy over SSH
+
+on:
+  workflow_call:
+    inputs:
+      version:
+        description: Image tag to deploy (vX.Y.Z, -dev.N or -rev.DATE)
+        required: true
+        type: string
+      environment:
+        description: GitHub environment that records the deployment
+        required: true
+        type: string
+      environment_url:
+        description: URL shown on the deployment record
+        required: true
+        type: string
+      script:
+        description: Deploy script in /usr/local/sbin on the VPS
+        required: true
+        type: string
+      args:
+        description: Extra script arguments, space separated
+        required: false
+        type: string
+        default: ""
+    secrets:
+      VPS_SSH_USER:
+        required: true
+      VPS_SSH_HOST:
+        required: true
+      VPS_SSH_PRIVATE_KEY:
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    environment:
+      name: ${{ inputs.environment }}
+      url: ${{ inputs.environment_url }}
+    permissions:
+      contents: read
+    steps:
+      - name: Load SSH private key
+        uses: webfactory/ssh-agent@e83874834305fe9a4a2997156cb26c5de65a8555 # v0.10.0
+        with:
+          ssh-private-key: ${{ secrets.VPS_SSH_PRIVATE_KEY }}
+          log-public-key: false
+
+      - name: Add VPS to known_hosts
+        env:
+          SSH_HOST: ${{ secrets.VPS_SSH_HOST }}
+        run: ssh-keyscan -H "$SSH_HOST" >> ~/.ssh/known_hosts
+
+      - name: Deploy to VPS
+        env:
+          SSH_USER: ${{ secrets.VPS_SSH_USER }}
+          SSH_HOST: ${{ secrets.VPS_SSH_HOST }}
+          VERSION: ${{ inputs.version }}
+          SCRIPT: ${{ inputs.script }}
+          ARGS: ${{ inputs.args }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-dev\.[0-9]+)?(-rev\.[0-9]+)?$ ]]; then
+            echo "::error::invalid version '$VERSION'"
+            exit 1
+          fi
+          if [[ ! "$SCRIPT" =~ ^[a-z0-9-]+$ ]]; then
+            echo "::error::invalid deploy script '$SCRIPT'"
+            exit 1
+          fi
+          extra_args=()
+          if [ -n "$ARGS" ]; then
+            read -r -a extra_args <<< "$ARGS"
+          fi
+          remote="sudo /usr/local/sbin/${SCRIPT} \"\$(cat)\""
+          for arg in "${extra_args[@]}"; do
+            remote+=" ${arg}"
+          done
+          # The remote command is built locally on purpose: args come from
+          # the caller workflow, not from this script's input stream.
+          # shellcheck disable=SC2029
+          printf '%s\n' "$VERSION" | ssh "${SSH_USER}@${SSH_HOST}" "$remote"
