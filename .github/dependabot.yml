@@ -1,7 +1,11 @@
 version: 2
 updates:
   - package-ecosystem: github-actions
-    directory: /
+    directories:
+      - '/'
+      - '/.github/actions/image-changes'
+      - '/.github/actions/planning-issue-sync'
+      - '/.github/actions/trivy-scan'
     schedule:
       interval: weekly
     cooldown:
