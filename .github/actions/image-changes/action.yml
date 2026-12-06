@@ -1,0 +1,49 @@
+name: Image-relevant changes
+description: Report whether a commit range touches files that affect the container image
+
+inputs:
+  base:
+    description: Base commit, tag or SHA
+    required: true
+  head:
+    description: Head commit, tag or SHA
+    required: true
+
+outputs:
+  changed:
+    description: '"true" when the range touches image-relevant files'
+    value: ${{ steps.detect.outputs.changed }}
+  files:
+    description: Newline-separated list of image-relevant files
+    value: ${{ steps.detect.outputs.files }}
+
+runs:
+  using: composite
+  steps:
+    - name: Detect
+      id: detect
+      shell: bash
+      env:
+        BASE: ${{ inputs.base }}
+        HEAD: ${{ inputs.head }}
+      run: |
+        set -euo pipefail
+        changed=false
+        relevant=""
+        if relevant=$("$GITHUB_ACTION_PATH/image-relevant-changes.sh" "$BASE" "$HEAD"); then
+          changed=true
+        else
+          status=$?
+          if [ "$status" -ne 1 ]; then
+            exit "$status"
+          fi
+        fi
+        if [ "$changed" = "true" ]; then
+          printf '%s\n' "$relevant"
+        fi
+        {
+          echo "changed=$changed"
+          echo "files<<EOF"
+          printf '%s\n' "$relevant"
+          echo "EOF"
+        } >> "$GITHUB_OUTPUT"

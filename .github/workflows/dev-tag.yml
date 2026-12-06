@@ -1,0 +1,104 @@
+name: Dev Tag
+
+on:
+  workflow_call:
+    inputs:
+      force:
+        description: Tag even when no image-relevant change is detected
+        required: false
+        type: boolean
+        default: false
+      ref:
+        description: Commit to tag (workflow_run passes the tested head SHA)
+        required: false
+        type: string
+        default: ""
+    secrets:
+      APP_CLIENT_ID:
+        required: true
+      APP_PRIVATE_KEY:
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  tag:
+    runs-on: ubuntu-latest
+    concurrency:
+      group: dev-tag
+      cancel-in-progress: false
+    steps:
+      - name: Generate app token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        id: app-token
+        with:
+          client-id: ${{ secrets.APP_CLIENT_ID }}
+          private-key: ${{ secrets.APP_PRIVATE_KEY }}
+          permission-contents: write
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ inputs.ref || github.ref }}
+          token: ${{ steps.app-token.outputs.token }}
+          fetch-depth: 0
+          persist-credentials: true
+
+      - name: Resolve previous dev tag
+        id: base
+        run: |
+          set -euo pipefail
+          BASE=$(git describe --tags --match 'v*-dev.*' --abbrev=0 HEAD 2>/dev/null || true)
+          echo "ref=$BASE" >> "$GITHUB_OUTPUT"
+
+      - name: Detect image-relevant changes
+        if: inputs.force == false && steps.base.outputs.ref != ''
+        id: relevant
+        uses: $/.github/actions/image-changes
+        with:
+          base: ${{ steps.base.outputs.ref }}
+          head: HEAD
+
+      - name: Decide whether to tag
+        id: decide
+        env:
+          FORCE: ${{ inputs.force }}
+          BASE: ${{ steps.base.outputs.ref }}
+          CHANGED: ${{ steps.relevant.outputs.changed }}
+        run: |
+          set -euo pipefail
+          if [ "$FORCE" = "true" ] || [ -z "$BASE" ]; then
+            echo "build=true" >> "$GITHUB_OUTPUT"
+          elif [ "$CHANGED" = "true" ]; then
+            echo "build=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "No image-relevant changes since $BASE: skip"
+            echo "build=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Calculate version
+        if: steps.decide.outputs.build == 'true'
+        id: version
+        run: |
+          set -euo pipefail
+          LATEST_TAG=$(git tag -l 'v*' | grep -vE '\-(dev|rev)' | sort -V | tail -1)
+          if [ -z "$LATEST_TAG" ]; then
+            COMMITS=$(git rev-list HEAD --count)
+            echo "tag=v0.0.0-dev.${COMMITS}" >> "$GITHUB_OUTPUT"
+          else
+            COMMITS=$(git rev-list "${LATEST_TAG}..HEAD" --count)
+            BASE=${LATEST_TAG#v}
+            echo "tag=v${BASE}-dev.${COMMITS}" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Create and push tag
+        if: steps.decide.outputs.build == 'true'
+        env:
+          INSTALLATION_ID: ${{ steps.app-token.outputs.installation-id }}
+          TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          set -euo pipefail
+          git config user.name  "tir-lavigny-cd[bot]"
+          git config user.email "${INSTALLATION_ID}+tir-lavigny-cd[bot]@users.noreply.github.com"
+          git tag -a "$TAG" -m "Dev build"
+          git push origin "$TAG"

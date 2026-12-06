@@ -1,0 +1,123 @@
+name: Sync planning issues
+description: Create, update or close issues in the planning repository by title
+
+inputs:
+  client-id:
+    description: GitHub App client ID
+    required: true
+  private-key:
+    description: GitHub App private key
+    required: true
+  repository:
+    description: Target repository in owner/name form
+    required: false
+    default: tir-lavigny/planning
+  label:
+    description: Label applied to the issues managed by this action
+    required: true
+  label-description:
+    description: Label description
+    required: false
+    default: Managed by CI
+  label-color:
+    description: Label color
+    required: false
+    default: '0e8a16'
+  assignee:
+    description: Issue assignee, skipped when empty
+    required: false
+    default: zurfjereluhmie
+  issues-file:
+    description: Path to a JSON array of {"title","body"} objects
+    required: true
+  close-missing:
+    description: Close open labelled issues whose title is absent from issues-file
+    required: false
+    default: 'false'
+
+runs:
+  using: composite
+  steps:
+    - name: Resolve target repository
+      id: target
+      shell: bash
+      env:
+        REPOSITORY: ${{ inputs.repository }}
+      run: |
+        set -euo pipefail
+        echo "owner=${REPOSITORY%%/*}" >> "$GITHUB_OUTPUT"
+        echo "name=${REPOSITORY#*/}" >> "$GITHUB_OUTPUT"
+
+    - name: Generate app token
+      id: app-token
+      uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+      with:
+        client-id: ${{ inputs.client-id }}
+        private-key: ${{ inputs.private-key }}
+        owner: ${{ steps.target.outputs.owner }}
+        repositories: ${{ steps.target.outputs.name }}
+        permission-issues: write
+
+    - name: Sync issues
+      shell: bash
+      env:
+        GH_TOKEN: ${{ steps.app-token.outputs.token }}
+        GH_REPO: ${{ inputs.repository }}
+        LABEL: ${{ inputs.label }}
+        LABEL_DESCRIPTION: ${{ inputs.label-description }}
+        LABEL_COLOR: ${{ inputs.label-color }}
+        ASSIGNEE: ${{ inputs.assignee }}
+        ISSUES_FILE: ${{ inputs.issues-file }}
+        CLOSE_MISSING: ${{ inputs.close-missing }}
+      run: |
+        set -euo pipefail
+        if [ ! -f "$ISSUES_FILE" ]; then
+          echo "::error::issues file not found: $ISSUES_FILE"
+          exit 1
+        fi
+        if ! jq -e 'type == "array"' "$ISSUES_FILE" >/dev/null; then
+          echo "::error::$ISSUES_FILE must be a JSON array"
+          exit 1
+        fi
+
+        gh label create "$LABEL" --repo "$GH_REPO" \
+          --description "$LABEL_DESCRIPTION" --color "$LABEL_COLOR" --force >/dev/null 2>&1 || true
+
+        OPEN_ISSUES="${RUNNER_TEMP}/open-issues.json"
+        gh issue list --repo "$GH_REPO" --state open --label "$LABEL" --limit 500 \
+          --json number,title > "$OPEN_ISSUES"
+
+        assignee_args=()
+        if [ -n "$ASSIGNEE" ]; then
+          assignee_args=(--assignee "$ASSIGNEE")
+        fi
+
+        while IFS= read -r item; do
+          title="$(jq -r '.title' <<<"$item")"
+          body="$(jq -r '.body' <<<"$item")"
+          number="$(jq -r --arg title "$title" \
+            '.[] | select(.title == $title) | .number' "$OPEN_ISSUES" | head -1)"
+          if [ -n "$number" ]; then
+            gh issue edit "$number" --repo "$GH_REPO" --body "$body" "${assignee_args[@]}"
+            echo "updated ${GH_REPO}#${number}: ${title}"
+          else
+            gh issue create --repo "$GH_REPO" --title "$title" --body "$body" \
+              --label "$LABEL" "${assignee_args[@]}"
+            echo "created issue in ${GH_REPO}: ${title}"
+          fi
+        done < <(jq -c '.[]' "$ISSUES_FILE")
+
+        if [ "$CLOSE_MISSING" = "true" ]; then
+          jq -r '.[].title' "$ISSUES_FILE" | sort > "${RUNNER_TEMP}/keep-titles.txt"
+          closed=0
+          while IFS=$'\t' read -r number title; do
+            if grep -Fxq "$title" "${RUNNER_TEMP}/keep-titles.txt"; then
+              continue
+            fi
+            gh issue close "$number" --repo "$GH_REPO" \
+              --comment "No longer detected by the latest scan." >/dev/null
+            echo "closed ${GH_REPO}#${number}: ${title}"
+            closed=$((closed + 1))
+          done < <(jq -r '.[] | "\(.number)\t\(.title)"' "$OPEN_ISSUES")
+          echo "closed ${closed} resolved issue(s)"
+        fi
