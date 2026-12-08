@@ -65,7 +65,7 @@ runs:
         git checkout -B "bump/${APP}"
 
         awk -v key="${APP}:" -v ver="  version: ${VERSION}" -v ts="  changed_at: ${now}" '
-          index($0, key) == 1 { block = 1 }
+          /^[a-zA-Z0-9_-]+:/ { block = (index($0, key) == 1) }
           block && /^  version:/ { print ver; next }
           block && /^  changed_at:/ { print ts; next }
           { print }
