@@ -3,7 +3,7 @@ description: Open or refresh the production deploy PR in tir-lavigny/ops for one
 
 inputs:
   app:
-    description: Application key in apps/production.yml (laravel or register)
+    description: Application key in apps/production.yml (app or register)
     required: true
   version:
     description: Release tag to deploy (vX.Y.Z or vX.Y.Z-rev.DATE)
@@ -44,7 +44,7 @@ runs:
         set -euo pipefail
 
         case "$APP" in
-          laravel|register) ;;
+          app|register) ;;
           *) echo "::error::unknown app '${APP}'"; exit 1 ;;
         esac
 
