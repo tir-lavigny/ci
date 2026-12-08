@@ -125,9 +125,11 @@ runs:
           exit 0
         fi
 
+        branch="bump/${APP}-${VERSION}"
+
         git clone --depth 1 "$remote" "$work"
         cd "$work"
-        git checkout -B "bump/${APP}"
+        git checkout -B "$branch"
 
         previous="$(awk -v key="${APP}:" '
           /^[a-zA-Z0-9_-]+:/ { block = (index($0, key) == 1); next }
@@ -143,15 +145,16 @@ runs:
 
         git add "$file"
         git commit -q -m "deploy: ${APP} ${VERSION}"
-        git push --force origin "bump/${APP}"
+        git push --force origin "$branch"
 
-        body="$(printf 'Deploy **%s %s** to production.\n\n- previous: %s\n- release: %s\n- state: `%s`\n\nMerging this PR deploys it; the VPS health gate runs before the deployment is recorded.' "$APP" "$VERSION" "${previous:-unknown}" "${RELEASE_URL:-n/a}" "$file")"
+        body="$(printf 'Deploy **%s %s** to production.\n\n- previous: %s\n- reference: %s\n- state: `%s`\n\nMerging this PR deploys it; the VPS health gate runs before the deployment is recorded.' "$APP" "$VERSION" "${previous:-unknown}" "${RELEASE_URL:-n/a}" "$file")"
 
-        if gh pr view "bump/${APP}" --repo "$repo" >/dev/null 2>&1; then
-          gh pr edit "bump/${APP}" --repo "$repo" --title "deploy: ${APP} ${VERSION}" --body "$body"
-          echo "refreshed existing PR for ${APP} ${VERSION}"
+        existing="$(gh pr list --repo "$repo" --head "$branch" --state open --json number --jq '.[0].number // empty')"
+        if [[ -n "$existing" ]]; then
+          gh pr edit "$existing" --repo "$repo" --title "deploy: ${APP} ${VERSION}" --body "$body"
+          echo "refreshed open PR #${existing} for ${APP} ${VERSION}"
         else
-          gh pr create --repo "$repo" --base main --head "bump/${APP}" \
+          gh pr create --repo "$repo" --base main --head "$branch" \
             --title "deploy: ${APP} ${VERSION}" --body "$body"
           echo "opened PR for ${APP} ${VERSION}"
         fi

@@ -22,6 +22,10 @@ on:
         required: false
         type: string
         default: ""
+      state_key:
+        description: Application key in the ops state file (app or register)
+        required: true
+        type: string
     secrets:
       APP_CLIENT_ID:
         required: true
@@ -46,7 +50,10 @@ jobs:
           PRODUCTION_URL: ${{ inputs.production_url }}
           TITLE: ${{ inputs.title }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-          DEPLOY_URL: ${{ github.server_url }}/${{ github.repository }}/actions/workflows/deploy-production.yml
+          STATE_KEY: ${{ inputs.state_key }}
+          OPS_EDIT_URL: https://github.com/tir-lavigny/ops/edit/main/apps/production.yml
+          OPS_PULLS_URL: https://github.com/tir-lavigny/ops/pulls
+          OPS_EMERGENCY_URL: https://github.com/tir-lavigny/ops/actions/workflows/emergency-deploy.yml
         run: |
           set -euo pipefail
           if [ -n "$STAGING" ]; then
@@ -62,11 +69,14 @@ jobs:
           ${STAGING_LINE}
           - **Scan**: gate passed (no fixable CRITICAL) — full report in the [build run](${RUN_URL}) step summary
 
-          Checklist:
-          - [ ] Review scan summary + staging
-          - [ ] Deploy: run [Deploy to production](${DEPLOY_URL}) with version \`${PROD}\`
+          A deploy PR is opened automatically in the state repo. Checklist:
+          - [ ] Review the scan summary and staging
+          - [ ] Review and merge the PR in [tir-lavigny/ops](${OPS_PULLS_URL}) — it sets \`apps/production.yml\` → \`${STATE_KEY}: ${PROD}\` (merge = deploy; the workflow passes \`--allow-rev\`)
           - [ ] Verify ${PRODUCTION_URL}
           - [ ] Close this issue
+
+          Direct edit if the PR is missing: [apps/production.yml](${OPS_EDIT_URL}).
+          If ops is unavailable: [Emergency deploy](${OPS_EMERGENCY_URL}) with confirm=deploy — state is not recorded there, drift will flag it.
 
           Body refreshes on every rebuild while open; closing after deployment re-notifies on the next cycle.
           EOF
