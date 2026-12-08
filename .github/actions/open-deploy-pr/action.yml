@@ -1,0 +1,95 @@
+name: Open deploy PR
+description: Open or refresh the production deploy PR in tir-lavigny/ops for one application
+
+inputs:
+  app:
+    description: Application key in apps/production.yml (laravel or register)
+    required: true
+  version:
+    description: Release tag to deploy (vX.Y.Z or vX.Y.Z-rev.DATE)
+    required: true
+  app-client-id:
+    description: GitHub App client ID with contents/pull-requests write on ops
+    required: true
+  app-private-key:
+    description: GitHub App private key
+    required: true
+  release-url:
+    description: Link to the GitHub Release, shown in the PR body
+    required: false
+    default: ""
+
+runs:
+  using: composite
+  steps:
+    - name: Generate token for ops
+      id: token
+      uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+      with:
+        client-id: ${{ inputs.app-client-id }}
+        private-key: ${{ inputs.app-private-key }}
+        owner: ${{ github.repository_owner }}
+        repositories: ops
+        permission-contents: write
+        permission-pull-requests: write
+
+    - name: Open or refresh the deploy PR
+      shell: bash
+      env:
+        GH_TOKEN: ${{ steps.token.outputs.token }}
+        APP: ${{ inputs.app }}
+        VERSION: ${{ inputs.version }}
+        RELEASE_URL: ${{ inputs.release-url }}
+      run: |
+        set -euo pipefail
+
+        case "$APP" in
+          laravel|register) ;;
+          *) echo "::error::unknown app '${APP}'"; exit 1 ;;
+        esac
+
+        if [[ ! "$VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-rev\.[0-9]+)?$ ]]; then
+          echo "::error::'${VERSION}' is not a release tag — refusing to open a production deploy PR"
+          exit 1
+        fi
+
+        now="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+        repo="${GITHUB_REPOSITORY_OWNER}/ops"
+        work="$(mktemp -d)"
+
+        git clone --depth 1 "https://x-access-token:${GH_TOKEN}@github.com/${repo}.git" "$work"
+        cd "$work"
+        git config user.name "tir-lavigny-cd[bot]"
+        git config user.email "${GITHUB_ACTOR_ID:-0}+tir-lavigny-cd[bot]@users.noreply.github.com"
+
+        git checkout -B "bump/${APP}"
+
+        awk -v key="${APP}:" -v ver="  version: ${VERSION}" -v ts="  changed_at: ${now}" '
+          index($0, key) == 1 { block = 1 }
+          block && /^  version:/ { print ver; next }
+          block && /^  changed_at:/ { print ts; next }
+          { print }
+        ' apps/production.yml > apps/production.yml.new
+        mv apps/production.yml.new apps/production.yml
+
+        if git diff --quiet; then
+          echo "apps/production.yml already pins ${APP} ${VERSION} — nothing to do"
+          exit 0
+        fi
+
+        previous="$(git show HEAD:apps/production.yml | awk -v key="${APP}:" 'index($0, key) == 1 { block = 1; next } block && /^  version:/ { sub(/^  version: /, ""); print; exit }')"
+
+        git add apps/production.yml
+        git commit -m "deploy: ${APP} ${VERSION}"
+        git push --force "https://x-access-token:${GH_TOKEN}@github.com/${repo}.git" "bump/${APP}"
+
+        body="$(printf 'Deploy **%s %s** to production.\n\n- previous: %s\n- release: %s\n- state: `apps/production.yml`\n\nMerging this PR deploys it; the VPS health gate runs before the deployment is recorded.' "$APP" "$VERSION" "${previous:-unknown}" "${RELEASE_URL:-n/a}")"
+
+        if gh pr view "bump/${APP}" --repo "$repo" >/dev/null 2>&1; then
+          gh pr edit "bump/${APP}" --repo "$repo" --title "deploy: ${APP} ${VERSION}" --body "$body"
+          echo "refreshed existing PR for ${APP} ${VERSION}"
+        else
+          gh pr create --repo "$repo" --base main --head "bump/${APP}" \
+            --title "deploy: ${APP} ${VERSION}" --body "$body"
+          echo "opened PR for ${APP} ${VERSION}"
+        fi
