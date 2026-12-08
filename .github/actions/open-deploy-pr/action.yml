@@ -85,8 +85,10 @@ runs:
           mv "$1.new" "$1"
         }
 
-        git config --global user.name "tir-lavigny-cd[bot]"
-        git config --global user.email "${GITHUB_ACTOR_ID:-0}+tir-lavigny-cd[bot]@users.noreply.github.com"
+        bot_login="tir-lavigny-cd[bot]"
+        bot_id="$(gh api '/users/tir-lavigny-cd%5Bbot%5D' --jq '.id' 2>/dev/null || true)"
+        git config --global user.name "$bot_login"
+        git config --global user.email "${bot_id:-${GITHUB_ACTOR_ID:-0}}+${bot_login}@users.noreply.github.com"
 
         if [[ "$MODE" == "commit" ]]; then
           git clone --depth 1 --branch main "$remote" "$work"
