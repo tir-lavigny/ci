@@ -1,13 +1,17 @@
-name: Open deploy PR
-description: Open or refresh the production deploy PR in tir-lavigny/ops for one application
+name: Update deploy state
+description: Open a production deploy PR or commit staging state in tir-lavigny/ops
 
 inputs:
   app:
-    description: Application key in apps/production.yml (app or register)
+    description: Application key in the state files (app or register)
     required: true
   version:
-    description: Release tag to deploy (vX.Y.Z or vX.Y.Z-rev.DATE)
+    description: Image tag (release for pr mode, dev tag for commit mode)
     required: true
+  mode:
+    description: "pr = production state PR, commit = direct staging state commit"
+    required: true
+    default: pr
   app-client-id:
     description: GitHub App client ID with contents/pull-requests write on ops
     required: true
@@ -33,12 +37,13 @@ runs:
         permission-contents: write
         permission-pull-requests: write
 
-    - name: Open or refresh the deploy PR
+    - name: Update the state file
       shell: bash
       env:
         GH_TOKEN: ${{ steps.token.outputs.token }}
         APP: ${{ inputs.app }}
         VERSION: ${{ inputs.version }}
+        MODE: ${{ inputs.mode }}
         RELEASE_URL: ${{ inputs.release-url }}
       run: |
         set -euo pipefail
@@ -48,42 +53,99 @@ runs:
           *) echo "::error::unknown app '${APP}'"; exit 1 ;;
         esac
 
-        if [[ ! "$VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-rev\.[0-9]+)?$ ]]; then
-          echo "::error::'${VERSION}' is not a release tag — refusing to open a production deploy PR"
-          exit 1
-        fi
+        case "$MODE" in
+          pr)
+            [[ "$VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-rev\.[0-9]+)?$ ]] \
+              || { echo "::error::'${VERSION}' is not a release tag"; exit 1; }
+            file="apps/production.yml"
+            ;;
+          commit)
+            [[ "$VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+-dev\.[0-9]+(-rev\.[0-9]+)?$ ]] \
+              || { echo "::error::'${VERSION}' is not a dev tag"; exit 1; }
+            file="apps/staging.yml"
+            ;;
+          *)
+            echo "::error::unknown mode '${MODE}'"
+            exit 1
+            ;;
+        esac
 
         now="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
         repo="${GITHUB_REPOSITORY_OWNER}/ops"
         work="$(mktemp -d)"
+        remote="https://x-access-token:${GH_TOKEN}@github.com/${repo}.git"
 
-        git clone --depth 1 "https://x-access-token:${GH_TOKEN}@github.com/${repo}.git" "$work"
-        cd "$work"
-        git config user.name "tir-lavigny-cd[bot]"
-        git config user.email "${GITHUB_ACTOR_ID:-0}+tir-lavigny-cd[bot]@users.noreply.github.com"
+        write_state() {
+          awk -v key="${APP}:" -v ver="  version: ${VERSION}" -v ts="  changed_at: ${now}" '
+            /^[a-zA-Z0-9_-]+:/ { block = (index($0, key) == 1) }
+            block && /^  version:/ { print ver; next }
+            block && /^  changed_at:/ { print ts; next }
+            { print }
+          ' "$1" > "$1.new"
+          mv "$1.new" "$1"
+        }
 
-        git checkout -B "bump/${APP}"
+        git config --global user.name "tir-lavigny-cd[bot]"
+        git config --global user.email "${GITHUB_ACTOR_ID:-0}+tir-lavigny-cd[bot]@users.noreply.github.com"
 
-        awk -v key="${APP}:" -v ver="  version: ${VERSION}" -v ts="  changed_at: ${now}" '
-          /^[a-zA-Z0-9_-]+:/ { block = (index($0, key) == 1) }
-          block && /^  version:/ { print ver; next }
-          block && /^  changed_at:/ { print ts; next }
-          { print }
-        ' apps/production.yml > apps/production.yml.new
-        mv apps/production.yml.new apps/production.yml
+        if [[ "$MODE" == "commit" ]]; then
+          git clone --depth 1 --branch main "$remote" "$work"
+          cd "$work"
 
-        if git diff --quiet; then
-          echo "apps/production.yml already pins ${APP} ${VERSION} — nothing to do"
+          committed=false
+          for attempt in 1 2 3; do
+            git fetch --depth 1 origin main
+            git reset --hard FETCH_HEAD
+
+            write_state "$file"
+
+            if git diff --quiet; then
+              echo "${file} already pins ${APP} ${VERSION} — nothing to do"
+              exit 0
+            fi
+
+            git add "$file"
+            git commit -q -m "staging: ${APP} ${VERSION}"
+
+            if git push origin HEAD:main; then
+              committed=true
+              break
+            fi
+
+            echo "::warning::push raced another writer (attempt ${attempt}) — retrying"
+            sleep 5
+          done
+
+          if [[ "$committed" != "true" ]]; then
+            echo "::error::could not commit staging state after 3 attempts"
+            exit 1
+          fi
+
+          echo "committed staging state for ${APP} ${VERSION}"
           exit 0
         fi
 
-        previous="$(git show HEAD:apps/production.yml | awk -v key="${APP}:" 'index($0, key) == 1 { block = 1; next } block && /^  version:/ { sub(/^  version: /, ""); print; exit }')"
+        git clone --depth 1 "$remote" "$work"
+        cd "$work"
+        git checkout -B "bump/${APP}"
 
-        git add apps/production.yml
-        git commit -m "deploy: ${APP} ${VERSION}"
-        git push --force "https://x-access-token:${GH_TOKEN}@github.com/${repo}.git" "bump/${APP}"
+        previous="$(awk -v key="${APP}:" '
+          /^[a-zA-Z0-9_-]+:/ { block = (index($0, key) == 1); next }
+          block && /^  version:/ { sub(/^  version: /, ""); print; exit }
+        ' "$file")"
 
-        body="$(printf 'Deploy **%s %s** to production.\n\n- previous: %s\n- release: %s\n- state: `apps/production.yml`\n\nMerging this PR deploys it; the VPS health gate runs before the deployment is recorded.' "$APP" "$VERSION" "${previous:-unknown}" "${RELEASE_URL:-n/a}")"
+        write_state "$file"
+
+        if git diff --quiet; then
+          echo "${file} already pins ${APP} ${VERSION} — nothing to do"
+          exit 0
+        fi
+
+        git add "$file"
+        git commit -q -m "deploy: ${APP} ${VERSION}"
+        git push --force origin "bump/${APP}"
+
+        body="$(printf 'Deploy **%s %s** to production.\n\n- previous: %s\n- release: %s\n- state: `%s`\n\nMerging this PR deploys it; the VPS health gate runs before the deployment is recorded.' "$APP" "$VERSION" "${previous:-unknown}" "${RELEASE_URL:-n/a}" "$file")"
 
         if gh pr view "bump/${APP}" --repo "$repo" >/dev/null 2>&1; then
           gh pr edit "bump/${APP}" --repo "$repo" --title "deploy: ${APP} ${VERSION}" --body "$body"
