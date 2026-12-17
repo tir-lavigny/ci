@@ -72,10 +72,15 @@ release branch. Idempotent on re-runs.
 Runs a deploy script on a host over SSH, in the caller's environment.
 
 - Inputs: `version`, `environment`, `environment_url`, `script`, `args`.
-- Secrets: `VPS_SSH_USER`, `VPS_SSH_HOST`, `VPS_SSH_PRIVATE_KEY`.
+- Secrets: `VPS_SSH_USER`, `VPS_SSH_HOST`, `VPS_SSH_PRIVATE_KEY`,
+  `VPS_SSH_KNOWN_HOSTS` (the host's known_hosts line; no `ssh-keyscan`).
 - `version` must match `vX.Y.Z[-dev.N][-rev.DATE]`; `script` must match
-  `^[a-z0-9-]+$`. Both are checked before anything is executed remotely.
-- `args` are appended to the deploy script call.
+  `^[a-z0-9-]+$`; each of `args` must match `^--[a-z-]+$`. All are checked
+  before anything is executed remotely.
+- The SSH command is `<script> [args]`, with `version` on stdin. The VPS user's
+  key is restricted to a gate script that checks the request and runs the
+  script through sudo (`docs/ci-access.md` in the infra repository), so the
+  command carries no `sudo` and no path.
 
 ### `rebuild-tags.yml`
 
