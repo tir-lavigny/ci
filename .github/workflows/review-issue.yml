@@ -26,6 +26,11 @@ on:
         description: Application key in the ops state file (app or register)
         required: true
         type: string
+      reason:
+        description: Why the production image was rebuilt (rebuild-tags prod_reason)
+        required: false
+        type: string
+        default: ""
     secrets:
       APP_CLIENT_ID:
         required: true
@@ -51,6 +56,7 @@ jobs:
           TITLE: ${{ inputs.title }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
           STATE_KEY: ${{ inputs.state_key }}
+          REASON: ${{ inputs.reason }}
           OPS_EDIT_URL: https://github.com/tir-lavigny/ops/edit/main/apps/production.yml
           OPS_PULLS_URL: https://github.com/tir-lavigny/ops/pulls
           OPS_EMERGENCY_URL: https://github.com/tir-lavigny/ops/actions/workflows/emergency-deploy.yml
@@ -66,6 +72,7 @@ jobs:
 
           - **Source repo**: [\`${SOURCE_REPO}\`](https://github.com/${SOURCE_REPO})
           - **Production tag**: \`${PROD}\` (images built + scan-gated, NOT deployed)
+          - **Why rebuilt**: ${REASON:-not given}
           ${STAGING_LINE}
           - **Scan**: gate passed (no fixable CRITICAL) — full report in the [build run](${RUN_URL}) step summary
 

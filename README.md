@@ -82,20 +82,52 @@ Runs a deploy script on a host over SSH, in the caller's environment.
   script through sudo (`docs/ci-access.md` in the infra repository), so the
   command carries no `sudo` and no path.
 
+### `build-images.yml`
+
+Builds and pushes an application's images for one tag, scans them
+(`trivy-scan`), then moves the deploy state: a dev tag commits
+`apps/staging.yml` in `ops` and gets a prerelease; a release or `-rev` tag
+opens a production PR in `ops`.
+
+- Inputs: `version`, `app` (`app`/`register`), `images` (JSON array of
+  `{"name","image","target"}`, one per Dockerfile target, built in parallel),
+  `build-args-staging`, `build-args-production` (`KEY=value` lines; the dev or
+  release set is used, plus `VITE_BUILD_TAG`).
+- Secrets: `APP_CLIENT_ID`, `APP_PRIVATE_KEY`; optional
+  `BUILD_SECRET_ARGS_STAGING`/`_PRODUCTION` for build args that come from
+  secrets (the caller composes them, e.g. `VITE_API_BASE_URL=${{ secrets.X }}`).
+- Caller job permissions: `contents: read`, `packages: write`.
+- Tags pushed: `<version>` and `<short-sha>` (production) or
+  `<short-sha>-stg` (staging). Layer cache per image and environment.
+- `-rev` tags build with `no-cache`, so `apk upgrade` in the Dockerfiles
+  fetches current packages; with the cache a rebuild reproduced the previous
+  image layer for layer.
+
 ### `rebuild-tags.yml`
 
 Creates the weekly `-rev.<date>` lineage tags at the latest release commit and
-the latest dev commit.
+the latest dev commit, for the lineages that need a rebuild.
 
-- Outputs: `prod`, `staging` (empty when no dev tag exists).
+- Inputs: `images` (image repositories, space separated), `severity`
+  (default `HIGH,CRITICAL`), `max-age-days` (default 28), `force`.
+- A lineage is rebuilt when its current image (newest of `<base>` and
+  `<base>-rev.*`) has fixable OS-package vulnerabilities at `severity`
+  (`trivy --pkg-types os`; locked app dependencies cannot change on a rebuild),
+  is at least `max-age-days` old, cannot be scanned, or `force` is set. Without
+  `images`, both lineages are rebuilt every time (pre-v3 behaviour).
+- Outputs: `prod`, `staging` (empty = no rebuild for that lineage),
+  `prod_reason`, `staging_reason`. The decision table is in the step summary.
+- Caller job permissions: `contents: read`, `packages: read` (scan).
 - Secrets: `APP_CLIENT_ID`, `APP_PRIVATE_KEY`.
-- Callers keep the schedule and their own build jobs.
+- Callers keep the schedule and their own build jobs, skipped when the
+  output is empty.
 
 ### `review-issue.yml`
 
 Builds the weekly review issue and syncs it through `planning-issue-sync`.
 
-- Inputs: `title`, `production_url`, `staging_url`, `prod`, `staging`.
+- Inputs: `title`, `production_url`, `staging_url`, `prod`, `staging`,
+  `state_key`, `reason` (optional, shown as "Why rebuilt").
 - Secrets: `APP_CLIENT_ID`, `APP_PRIVATE_KEY`.
 - Call it only when the rebuild builds succeeded; the condition is the
   caller's.

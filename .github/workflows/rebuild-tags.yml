@@ -1,7 +1,36 @@
 name: Rebuild tags
 
+# Weekly rebuild lineage tags: <release>-rev.<date> for production and
+# <dev>-rev.<date> for staging. With `images` set, a lineage is rebuilt only
+# when it needs it: its current image has fixable OS-package vulnerabilities
+# (a no-cache rebuild runs `apk upgrade`), it is older than `max-age-days`, or
+# the run was forced. Application dependencies are locked, so a rebuild cannot
+# change them and they are not part of the decision. An empty output means
+# "no rebuild" for that lineage.
+
 on:
   workflow_call:
+    inputs:
+      images:
+        description: Image repositories to check, space separated (e.g. "ghcr.io/org/app ghcr.io/org/web"). Empty = always rebuild (no check).
+        required: false
+        type: string
+        default: ""
+      severity:
+        description: Trivy severities that make an OS-package fix worth a rebuild
+        required: false
+        type: string
+        default: HIGH,CRITICAL
+      max-age-days:
+        description: Rebuild anyway when the current image of a lineage is at least this old
+        required: false
+        type: number
+        default: 28
+      force:
+        description: Rebuild both lineages without checking (e.g. a manual run)
+        required: false
+        type: boolean
+        default: false
     secrets:
       APP_CLIENT_ID:
         required: true
@@ -9,11 +38,17 @@ on:
         required: true
     outputs:
       prod:
-        description: Production rebuild tag
+        description: Production rebuild tag, empty when production needs no rebuild
         value: ${{ jobs.rebuild-tags.outputs.prod }}
       staging:
-        description: Staging rebuild tag, empty when no dev tag exists
+        description: Staging rebuild tag, empty when staging needs no rebuild or no dev tag exists
         value: ${{ jobs.rebuild-tags.outputs.staging }}
+      prod_reason:
+        description: Why production is (or is not) rebuilt
+        value: ${{ jobs.rebuild-tags.outputs.prod_reason }}
+      staging_reason:
+        description: Why staging is (or is not) rebuilt
+        value: ${{ jobs.rebuild-tags.outputs.staging_reason }}
 
 permissions:
   contents: read
@@ -23,9 +58,12 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
+      packages: read
     outputs:
       prod: ${{ steps.compute.outputs.prod }}
       staging: ${{ steps.compute.outputs.staging }}
+      prod_reason: ${{ steps.compute.outputs.prod_reason }}
+      staging_reason: ${{ steps.compute.outputs.staging_reason }}
     steps:
       - name: Generate app token
         uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
@@ -43,36 +81,91 @@ jobs:
           fetch-depth: 0
           persist-credentials: true
 
-      - name: Compute and create rev tags
+      - name: Log in to GHCR
+        if: inputs.images != ''
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Set up Trivy
+        if: inputs.images != ''
+        uses: aquasecurity/setup-trivy@81e514348e19b6112ce2a7e3ecbafe19c1e1f567 # v0.3.1
+        with:
+          version: v0.76.1
+          cache: true
+
+      - name: Decide and create rev tags
         id: compute
         env:
           INSTALLATION_ID: ${{ steps.app-token.outputs.installation-id }}
+          IMAGES: ${{ inputs.images }}
+          SEVERITY: ${{ inputs.severity }}
+          MAX_AGE_DAYS: ${{ inputs.max-age-days }}
+          FORCE: ${{ inputs.force }}
         run: |
           set -euo pipefail
           DATE=$(date -u +%Y%m%d)
+          NOW=$(date -u +%s)
 
           LATEST=$(git tag -l 'v*' | grep -vE '\-(dev|rev)' | sort -V | tail -1)
           if [ -z "$LATEST" ]; then echo "::error::no release tag found"; exit 1; fi
-          PROD="${LATEST}-rev.${DATE}"
-
           LATEST_DEV=$(git tag -l 'v*' | grep -v rev | grep -E '\-dev\.' | sort -V | tail -1 || true)
-          STAGING=""
-          if [ -n "$LATEST_DEV" ]; then
-            STAGING="${LATEST_DEV}-rev.${DATE}"
-          else
-            echo "::warning::no dev tag found — staging rebuild skipped"
-          fi
 
-          echo "prod=${PROD}" >> "$GITHUB_OUTPUT"
-          echo "staging=${STAGING}" >> "$GITHUB_OUTPUT"
+          # Newest tag of a lineage: the base tag or its latest -rev.<date>.
+          current_tag() {
+            git tag -l "$1" "$1-rev.*" | sort -V | tail -1
+          }
+
+          # Age of a tag's image in days: the date in -rev.<date>, else the
+          # tag's creation date.
+          tag_age_days() {
+            local built
+            if [[ "$1" =~ -rev\.([0-9]{8})$ ]]; then
+              built=$(date -u -d "${BASH_REMATCH[1]}" +%s)
+            else
+              built=$(git for-each-ref --format='%(creatordate:unix)' "refs/tags/$1")
+            fi
+            echo $(( (NOW - built) / 86400 ))
+          }
+
+          # Prints why the lineage needs a rebuild, or nothing.
+          rebuild_reason() {
+            local tag="$1" age image out count total=0 details=()
+            if [[ "$FORCE" == "true" ]]; then
+              echo "forced (manual run)"
+              return
+            fi
+            if [[ -z "$IMAGES" ]]; then
+              echo "no image check configured"
+              return
+            fi
+            age=$(tag_age_days "$tag")
+            if (( age >= MAX_AGE_DAYS )); then
+              echo "current image ${tag} is ${age} days old (limit ${MAX_AGE_DAYS})"
+              return
+            fi
+            for image in $IMAGES; do
+              if ! out=$(trivy image --image-src remote --pkg-types os --scanners vuln \
+                  --ignore-unfixed --severity "$SEVERITY" --skip-version-check \
+                  --quiet --timeout 15m --format json "${image}:${tag}"); then
+                echo "cannot scan ${image}:${tag}"
+                return
+              fi
+              count=$(jq '[.Results[]?.Vulnerabilities[]?] | length' <<< "$out")
+              if (( count > 0 )); then
+                total=$((total + count))
+                details+=("${image##*/}: ${count}")
+              fi
+            done
+            if (( total > 0 )); then
+              echo "${total} fixable ${SEVERITY} OS-package vulnerabilities in ${tag} (${details[*]})"
+            fi
+          }
 
           git config user.name "tir-lavigny-cd[bot]"
           git config user.email "${INSTALLATION_ID}+tir-lavigny-cd[bot]@users.noreply.github.com"
-          PROD_COMMIT=$(git rev-parse "${LATEST}^{commit}")
-          STAGING_COMMIT=""
-          if [ -n "$LATEST_DEV" ]; then
-            STAGING_COMMIT=$(git rev-parse "${LATEST_DEV}^{commit}")
-          fi
           tag_commit() {
             local tag="$1" commit="$2"
             if git rev-parse "$tag" >/dev/null 2>&1; then
@@ -83,7 +176,39 @@ jobs:
               echo "created: $tag -> $(git rev-parse --short "$commit")"
             fi
           }
-          tag_commit "$PROD" "$PROD_COMMIT"
-          if [ -n "$STAGING" ]; then
-            tag_commit "$STAGING" "$STAGING_COMMIT"
+
+          {
+            echo "### Weekly rebuild decision"
+            echo
+            echo "| lineage | current image | rebuild | reason |"
+            echo "|---|---|---|---|"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          # decide <lineage> <base tag> <output name>
+          decide() {
+            local lineage="$1" base="$2" output="$3" current reason rev=""
+            current=$(current_tag "$base")
+            reason=$(rebuild_reason "$current")
+            if [[ -n "$reason" ]]; then
+              rev="${base}-rev.${DATE}"
+              tag_commit "$rev" "$(git rev-parse "${base}^{commit}")"
+            else
+              reason="no fixable ${SEVERITY} OS-package vulnerability, image younger than ${MAX_AGE_DAYS} days"
+            fi
+            printf '| %s | %s | %s | %s |\n' "$lineage" "\`${current}\`" "${rev:-no}" "$reason" >> "$GITHUB_STEP_SUMMARY"
+            {
+              echo "${output}=${rev}"
+              echo "${output}_reason=${reason}"
+            } >> "$GITHUB_OUTPUT"
+          }
+
+          decide production "$LATEST" prod
+          if [ -n "$LATEST_DEV" ]; then
+            decide staging "$LATEST_DEV" staging
+          else
+            echo "::warning::no dev tag found — staging rebuild skipped"
+            {
+              echo "staging="
+              echo "staging_reason=no dev tag"
+            } >> "$GITHUB_OUTPUT"
           fi

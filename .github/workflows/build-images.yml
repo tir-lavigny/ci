@@ -1,0 +1,256 @@
+name: Build images
+
+# Builds, pushes and scans an application's images for one tag, then moves
+# the deploy state: a dev tag commits apps/staging.yml in ops and gets a
+# prerelease, a release or rev tag opens a production PR in ops.
+# Rev tags (weekly rebuilds) build without the layer cache, so the
+# Dockerfiles' `apk upgrade` really fetches current packages.
+
+on:
+  workflow_call:
+    inputs:
+      version:
+        description: Tag to build (vX.Y.Z, vX.Y.Z-dev.N, with an optional -rev.DATE)
+        required: true
+        type: string
+      app:
+        description: Application key in the ops state files (app or register)
+        required: true
+        type: string
+      images:
+        description: 'JSON array of {"name","image","target"}: one image per Dockerfile target (Dockerfile at the repository root)'
+        required: true
+        type: string
+      build-args-staging:
+        description: Extra build args (one KEY=value per line) for dev tags
+        required: false
+        type: string
+        default: ""
+      build-args-production:
+        description: Extra build args (one KEY=value per line) for release and rev tags
+        required: false
+        type: string
+        default: ""
+    secrets:
+      APP_CLIENT_ID:
+        required: true
+      APP_PRIVATE_KEY:
+        required: true
+      BUILD_SECRET_ARGS_STAGING:
+        description: Build args from secrets (one KEY=value per line) for dev tags
+        required: false
+      BUILD_SECRET_ARGS_PRODUCTION:
+        description: Build args from secrets (one KEY=value per line) for release and rev tags
+        required: false
+    outputs:
+      version:
+        description: The tag that was built
+        value: ${{ jobs.meta.outputs.version }}
+      is_dev:
+        description: '"true" for a dev tag (staging), "false" otherwise'
+        value: ${{ jobs.meta.outputs.is_dev }}
+
+permissions:
+  contents: read
+
+jobs:
+  meta:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      is_dev: ${{ steps.meta.outputs.is_dev }}
+      env: ${{ steps.meta.outputs.env }}
+      rebuild: ${{ steps.meta.outputs.rebuild }}
+      sha_tag: ${{ steps.meta.outputs.sha_tag }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.version }}
+          persist-credentials: false
+
+      - name: Compute build metadata
+        id: meta
+        env:
+          VERSION: ${{ inputs.version }}
+          APP: ${{ inputs.app }}
+          IMAGES: ${{ inputs.images }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-dev\.[0-9]+)?(-rev\.[0-9]+)?$ ]]; then
+            echo "::error::invalid version '$VERSION'"
+            exit 1
+          fi
+          if [[ ! "$APP" =~ ^(app|register)$ ]]; then
+            echo "::error::invalid app '$APP'"
+            exit 1
+          fi
+          if ! jq -e 'type == "array" and length > 0 and all(.[]; (.name | type) == "string" and (.image | type) == "string" and (.target | type) == "string")' <<< "$IMAGES" > /dev/null; then
+            echo "::error::images must be a non-empty JSON array of {name, image, target}"
+            exit 1
+          fi
+          short_sha="$(git rev-parse --short=7 HEAD)"
+          {
+            echo "version=${VERSION}"
+            if [[ "$VERSION" == *-dev* ]]; then
+              echo "is_dev=true"
+              echo "env=staging"
+              echo "sha_tag=${short_sha}-stg"
+            else
+              echo "is_dev=false"
+              echo "env=production"
+              echo "sha_tag=${short_sha}"
+            fi
+            if [[ "$VERSION" == *-rev.* ]]; then
+              echo "rebuild=true"
+            else
+              echo "rebuild=false"
+            fi
+          } >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: meta
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: true
+      matrix:
+        include: ${{ fromJSON(inputs.images) }}
+    concurrency:
+      group: build-${{ github.repository }}-${{ matrix.name }}-${{ needs.meta.outputs.env }}
+      cancel-in-progress: false
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.meta.outputs.version }}
+          persist-credentials: false
+
+      - name: Log in to GHCR
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Build and push ${{ matrix.name }}
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: Dockerfile
+          target: ${{ matrix.target }}
+          push: true
+          no-cache: ${{ needs.meta.outputs.rebuild == 'true' }}
+          build-args: |
+            ${{ needs.meta.outputs.env == 'staging' && inputs.build-args-staging || '' }}
+            ${{ needs.meta.outputs.env == 'production' && inputs.build-args-production || '' }}
+            ${{ needs.meta.outputs.env == 'staging' && secrets.BUILD_SECRET_ARGS_STAGING || '' }}
+            ${{ needs.meta.outputs.env == 'production' && secrets.BUILD_SECRET_ARGS_PRODUCTION || '' }}
+            VITE_BUILD_TAG=${{ needs.meta.outputs.version }}
+          tags: |
+            ${{ matrix.image }}:${{ needs.meta.outputs.version }}
+            ${{ matrix.image }}:${{ needs.meta.outputs.sha_tag }}
+          cache-from: type=gha,scope=${{ matrix.name }}-${{ needs.meta.outputs.env }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.name }}-${{ needs.meta.outputs.env }}
+
+  scan:
+    needs: [meta, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: read
+    steps:
+      - name: Log in to GHCR
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: List image references
+        id: refs
+        env:
+          IMAGES: ${{ inputs.images }}
+          VERSION: ${{ needs.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+          refs="$(jq -c --arg v "$VERSION" '[.[] | {name, ref: "\(.image):\($v)"}]' <<< "$IMAGES")"
+          echo "images=${refs}" >> "$GITHUB_OUTPUT"
+
+      - name: Scan images
+        uses: $/.github/actions/trivy-scan
+        with:
+          version: ${{ needs.meta.outputs.version }}
+          images: ${{ steps.refs.outputs.images }}
+          app-client-id: ${{ secrets.APP_CLIENT_ID }}
+          app-private-key: ${{ secrets.APP_PRIVATE_KEY }}
+
+  update-staging-state:
+    needs: [meta, scan]
+    if: needs.meta.outputs.is_dev == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    concurrency:
+      group: ${{ inputs.app }}-staging-state
+      cancel-in-progress: false
+    steps:
+      - name: Commit staging state to ops
+        uses: $/.github/actions/open-deploy-pr
+        with:
+          app: ${{ inputs.app }}
+          mode: commit
+          version: ${{ needs.meta.outputs.version }}
+          app-client-id: ${{ secrets.APP_CLIENT_ID }}
+          app-private-key: ${{ secrets.APP_PRIVATE_KEY }}
+
+  dev-release:
+    needs: [meta, scan]
+    if: needs.meta.outputs.is_dev == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Generate app token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        id: app-token
+        with:
+          client-id: ${{ secrets.APP_CLIENT_ID }}
+          private-key: ${{ secrets.APP_PRIVATE_KEY }}
+          permission-contents: write
+
+      - name: Create dev release
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          GH_REPO: ${{ github.repository }}
+          VERSION: ${{ needs.meta.outputs.version }}
+        run: |
+          gh release view "$VERSION" >/dev/null 2>&1 || \
+          gh release create "$VERSION" \
+            --title "$VERSION" \
+            --prerelease \
+            --generate-notes
+
+  open-deploy-pr:
+    needs: [meta, scan]
+    if: needs.meta.outputs.is_dev == 'false'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Open deploy PR in ops
+        uses: $/.github/actions/open-deploy-pr
+        with:
+          app: ${{ inputs.app }}
+          mode: pr
+          version: ${{ needs.meta.outputs.version }}
+          app-client-id: ${{ secrets.APP_CLIENT_ID }}
+          app-private-key: ${{ secrets.APP_PRIVATE_KEY }}
+          release-url: ${{ needs.meta.outputs.rebuild == 'true' && format('{0}/{1}/actions/runs/{2}', github.server_url, github.repository, github.run_id) || format('{0}/{1}/releases/tag/{2}', github.server_url, github.repository, needs.meta.outputs.version) }}
