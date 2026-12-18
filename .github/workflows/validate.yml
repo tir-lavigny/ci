@@ -10,7 +10,18 @@ permissions:
   contents: read
 
 jobs:
+  # The shared workflow lint, run on this repository itself: every change to
+  # lint-workflows.yml is exercised here before it is released.
+  lint:
+    permissions:
+      contents: read
+    # ./ rather than $/: actionlint 1.7.12 rejects $/ in a job-level uses.
+    uses: ./.github/workflows/lint-workflows.yml # zizmor: ignore[self-repository]
+
+  # "validate" is the required status check of the main ruleset: it waits for
+  # the lint jobs, so a lint failure blocks the merge through it.
   validate:
+    needs: lint
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -18,27 +29,11 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Install actionlint (pinned + checksum) and shellcheck
+      - name: Install PyYAML
         run: |
           set -euo pipefail
           sudo apt-get update -qq
-          sudo apt-get install -y -qq --no-install-recommends shellcheck python3-yaml
-          curl -sSLo /tmp/actionlint.tar.gz \
-            https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_amd64.tar.gz
-          echo "8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8  /tmp/actionlint.tar.gz" | sha256sum -c -
-          tar -xzf /tmp/actionlint.tar.gz -C /tmp actionlint
-          sudo install -m 0755 /tmp/actionlint /usr/local/bin/actionlint
-
-      - name: actionlint
-        run: actionlint .github/workflows/*.yml
-
-      - name: zizmor
-        uses: zizmorcore/zizmor-action@1b4550e929643b8b26a62303c6bd64814271a4f1 # v0.9.2
-        with:
-          version: 1.33.1
-          persona: regular
-          advanced-security: false
-          annotations: true
+          sudo apt-get install -y -qq --no-install-recommends python3-yaml
 
       - name: Reject malformed run blocks
         run: python3 .github/scripts/check-run-blocks.py
