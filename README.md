@@ -122,6 +122,31 @@ the latest dev commit, for the lineages that need a rebuild.
 - Callers keep the schedule and their own build jobs, skipped when the
   output is empty.
 
+### `lint-workflows.yml`
+
+Lints the caller's workflows: actionlint (correctness, with shellcheck on
+every `run:` block) and zizmor (security). Tool versions are pinned here, so
+a bump reaches a repository when it moves its pin to the next release.
+
+```yaml
+jobs:
+  lint:
+    permissions:
+      contents: read
+    uses: tir-lavigny/ci/.github/workflows/lint-workflows.yml@<sha> # vX.Y.Z
+```
+
+- Checks: `lint / actionlint` and `lint / zizmor` (with `lint` as the caller
+  job name).
+- Inputs: `actionlint-ignore` (regular expressions, one per line, for
+  findings actionlint gets wrong, e.g. `$/` calls it predates),
+  `zizmor-persona` (default `regular`).
+- No path filter in the caller: the check takes about 30 seconds, and a
+  path-filtered required check stays pending on PRs that do not touch
+  `.github/`.
+- A finding that must stay is suppressed on its line with
+  `# zizmor: ignore[<audit>]` and a comment saying why.
+
 ### `review-issue.yml`
 
 Builds the weekly review issue and syncs it through `planning-issue-sync`.
@@ -150,8 +175,9 @@ Builds the weekly review issue and syncs it through `planning-issue-sync`.
 
 ## Releasing a change
 
-1. Open a PR against `main`. `validate` must pass (actionlint with
-   shellcheck, zizmor, YAML and `bash -n` on every run block).
+1. Open a PR against `main`. `validate` must pass: it runs this repository's
+   own `lint-workflows.yml` (actionlint with shellcheck, zizmor), then YAML and
+   `bash -n` on every run block.
 2. Merge, then publish the release at the merge commit:
 
    ```sh
