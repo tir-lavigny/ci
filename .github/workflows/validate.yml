@@ -19,11 +19,23 @@ jobs:
     uses: ./.github/workflows/lint-workflows.yml # zizmor: ignore[self-repository]
 
   # "validate" is the required status check of the main ruleset: it waits for
-  # the lint jobs, so a lint failure blocks the merge through it.
+  # the lint jobs and fails unless they passed. Always runs: a job skipped
+  # because a needed job failed reports "skipped", which a required check
+  # accepts as a pass.
   validate:
     needs: lint
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     steps:
+      - name: Require a passing lint
+        env:
+          LINT_RESULT: ${{ needs.lint.result }}
+        run: |
+          if [[ "$LINT_RESULT" != "success" ]]; then
+            echo "::error::lint finished with '$LINT_RESULT'"
+            exit 1
+          fi
+
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
