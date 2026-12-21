@@ -53,9 +53,8 @@ runs:
           names+=("$name")
           trivy image --scanners vuln,secret --image-src remote --skip-check-update \
             --skip-version-check --ignore-unfixed --severity HIGH,CRITICAL \
-            --timeout 15m --quiet --format json -o "${OUT}/${name}.json" "$ref" &
+            --timeout 15m --quiet --format json -o "${OUT}/${name}.json" "$ref"
         done < <(jq -r '.[] | "\(.name)\t\(.ref)"' <<< "$IMAGES")
-        wait
 
         {
           echo "## Trivy scan: ${VERSION}"
