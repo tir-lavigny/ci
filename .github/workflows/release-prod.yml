@@ -100,5 +100,6 @@ jobs:
           git tag -a "$version" -m "Release ${version}"
           git push origin "$version"
 
-          gh release create "$version" --title "$version" --generate-notes
+          # Dev tags have no release: name the start of the notes explicitly.
+          gh release create "$version" --title "$version" --generate-notes --notes-start-tag "$latest"
           echo "released ${version} (from PR #${pr_number})"

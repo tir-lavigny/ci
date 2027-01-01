@@ -1,8 +1,8 @@
 name: Build images
 
 # Builds, pushes and scans an application's images for one tag, then moves
-# the deploy state: a dev tag commits apps/staging.yml in ops and gets a
-# prerelease, a release or rev tag opens a production PR in ops.
+# the deploy state: a dev tag commits apps/staging.yml in ops, a release or rev
+# tag opens a production PR in ops.
 # Rev tags (weekly rebuilds) build without the layer cache, so the
 # Dockerfiles' `apk upgrade` really fetches current packages.
 
@@ -210,33 +210,6 @@ jobs:
           version: ${{ needs.meta.outputs.version }}
           app-client-id: ${{ secrets.APP_CLIENT_ID }}
           app-private-key: ${{ secrets.APP_PRIVATE_KEY }}
-
-  dev-release:
-    needs: [meta, scan]
-    if: needs.meta.outputs.is_dev == 'true'
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-    steps:
-      - name: Generate app token
-        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
-        id: app-token
-        with:
-          client-id: ${{ secrets.APP_CLIENT_ID }}
-          private-key: ${{ secrets.APP_PRIVATE_KEY }}
-          permission-contents: write
-
-      - name: Create dev release
-        env:
-          GH_TOKEN: ${{ steps.app-token.outputs.token }}
-          GH_REPO: ${{ github.repository }}
-          VERSION: ${{ needs.meta.outputs.version }}
-        run: |
-          gh release view "$VERSION" >/dev/null 2>&1 || \
-          gh release create "$VERSION" \
-            --title "$VERSION" \
-            --prerelease \
-            --generate-notes
 
   open-deploy-pr:
     needs: [meta, scan]
