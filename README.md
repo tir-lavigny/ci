@@ -52,12 +52,16 @@ image-relevant changes.
 ### `release-pr.yml`
 
 Computes the next release version from the last release tag, renames the
-release PR and comments the computation. The job name is
-`Compute release version`, which is the required check on the release branch.
+release PR, comments the computation and labels the PR `skip-release-notes`.
+The job name is `Compute release version`, which is the required check on the
+release branch.
 
 - Trigger stays in the caller (`pull_request`, `opened`/`edited`/`synchronize`).
 - Secrets: `APP_CLIENT_ID`, `APP_PRIVATE_KEY`.
 - Caller job needs `contents: read` and `pull-requests: write`.
+- The label must exist in the caller repository, and its `.github/release.yml`
+  must list it under `changelog.exclude.labels`. Add it by hand to any other PR
+  that should stay out of the release notes.
 
 ### `release-prod.yml`
 
@@ -86,8 +90,8 @@ Runs a deploy script on a host over SSH, in the caller's environment.
 
 Builds and pushes an application's images for one tag, scans them
 (`trivy-scan`), then moves the deploy state: a dev tag commits
-`apps/staging.yml` in `ops` and gets a prerelease; a release or `-rev` tag
-opens a production PR in `ops`.
+`apps/staging.yml` in `ops`; a release or `-rev` tag opens a production PR in
+`ops`. Only release tags get a GitHub Release (`release-prod.yml`).
 
 - Inputs: `version`, `app` (`app`/`register`), `images` (JSON array of
   `{"name","image","target"}`, one per Dockerfile target, built in parallel),

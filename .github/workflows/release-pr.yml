@@ -126,3 +126,15 @@ jobs:
           fi
           echo "::error::PR title must contain #major, #minor or #patch"
           exit 1
+
+      # Only reached by a valid release PR. The caller's .github/release.yml
+      # excludes this label from the generated release notes.
+      - name: Keep the release PR out of the release notes
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          GH_REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+          gh api --silent "repos/${GH_REPO}/issues/${PR_NUMBER}/labels" -f "labels[]=skip-release-notes" \
+            || echo "::warning::could not label PR #${PR_NUMBER} with skip-release-notes"
